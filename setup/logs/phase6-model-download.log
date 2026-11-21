@@ -1,0 +1,23 @@
+Fetching 10 files:   0%|          | 0/10 [00:00<?, ?it/s]Still waiting to acquire lock on /home/dev/huggingface/Qwen3-0.6B/.cache/huggingface/.gitignore.lock (elapsed: 0.1 seconds)
+Downloading 'tokenizer.json' to '/home/dev/huggingface/Qwen3-0.6B/.cache/huggingface/download/HgM_lKo9sdSCfRtVg7MMFS7EKqo=.aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4.incomplete'
+Downloading 'LICENSE' to '/home/dev/huggingface/Qwen3-0.6B/.cache/huggingface/download/DhCjcNQuMpl4FL346qr3tvNUCgY=.6634c8cc3133b3848ec74b9f275acaaa1ea618ab.incomplete'
+Downloading 'config.json' to '/home/dev/huggingface/Qwen3-0.6B/.cache/huggingface/download/8_PA_wEVGiVa2goH2H4KQOQpvVY=.f5c3703b78ae2a478ae15b247e9f855e0ce2107b.incomplete'
+Downloading 'model.safetensors' to '/home/dev/huggingface/Qwen3-0.6B/.cache/huggingface/download/xGOKKLRSlIhH692hSVvI1-gpoa8=.f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b.incomplete'
+Downloading '.gitattributes' to '/home/dev/huggingface/Qwen3-0.6B/.cache/huggingface/download/wPaCkH-WbT7GsmxMKKrNZTV4nSM=.52373fe24473b1aa44333d318f578ae6bf04b49b.incomplete'
+Downloading 'README.md' to '/home/dev/huggingface/Qwen3-0.6B/.cache/huggingface/download/Xn7B-BWUGOee2Y6hCZtEhtFu4BE=.a50b19e76f5274f9ec99f5a5d99873dca5bff25e.incomplete'
+Downloading 'merges.txt' to '/home/dev/huggingface/Qwen3-0.6B/.cache/huggingface/download/PtHk0z_I45atnj23IIRhTExwT3w=.31349551d90c7606f325fe0f11bbb8bd5fa0d7c7.incomplete'
+Downloading 'generation_config.json' to '/home/dev/huggingface/Qwen3-0.6B/.cache/huggingface/download/3EVKVggOldJcKSsGjSdoUCN1AyQ=.20a8a9156fc8c3f25295ca067f61fdf120d517c5.incomplete'
+Download complete. Moving file to /home/dev/huggingface/Qwen3-0.6B/config.json
+Download complete. Moving file to /home/dev/huggingface/Qwen3-0.6B/LICENSE
+Download complete. Moving file to /home/dev/huggingface/Qwen3-0.6B/.gitattributes
+Download complete. Moving file to /home/dev/huggingface/Qwen3-0.6B/generation_config.json
+Download complete. Moving file to /home/dev/huggingface/Qwen3-0.6B/README.md
+Download complete. Moving file to /home/dev/huggingface/Qwen3-0.6B/merges.txt
+Downloading 'vocab.json' to '/home/dev/huggingface/Qwen3-0.6B/.cache/huggingface/download/j3m-Hy6QvBddw8RXA1uSWl1AJ0c=.4783fe10ac3adce15ac8f358ef5462739852c569.incomplete'
+Downloading 'tokenizer_config.json' to '/home/dev/huggingface/Qwen3-0.6B/.cache/huggingface/download/vzaExXFZNBay89bvlQv-ZcI6BTg=.417d038a63fa3de29cfde265caedae14d1a58d92.incomplete'
+Download complete. Moving file to /home/dev/huggingface/Qwen3-0.6B/tokenizer_config.json
+Download complete. Moving file to /home/dev/huggingface/Qwen3-0.6B/vocab.json
+Fetching 10 files:  80%|████████  | 8/10 [00:01<00:00,  5.41it/s]Fetching 10 files:  80%|████████  | 8/10 [00:20<00:05,  2.50s/it]Download complete. Moving file to /home/dev/huggingface/Qwen3-0.6B/tokenizer.json
+Fetching 10 files:  90%|█████████ | 9/10 [00:24<00:02,  2.69s/it]Download complete. Moving file to /home/dev/huggingface/Qwen3-0.6B/model.safetensors
+Fetching 10 files: 100%|██████████| 10/10 [06:07<00:00, 36.75s/it]Fetching 10 files: 100%|██████████| 10/10 [06:07<00:00, 36.75s/it]
+/home/dev/huggingface/Qwen3-0.6B

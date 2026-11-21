@@ -1,0 +1,5 @@
+triton: 3.1.0
+GPU   : NVIDIA GeForce RTX 4060 Laptop GPU
+add kernel    : max_abs=0.00e+00 PASS
+softmax kernel: max_abs=7.45e-09 PASS
+RESULT: ALL PASS

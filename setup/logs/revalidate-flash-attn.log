@@ -1,0 +1,13 @@
+===== FlashAttention environment =====
+flash_attn version : 2.8.3.post2
+flash_attn file    : /home/dev/miniforge3/envs/nano-vllm/lib/python3.11/site-packages/flash_attn/__init__.py
+torch              : 2.5.1+cu124
+GPU                : NVIDIA GeForce RTX 4060 Laptop GPU
+capability         : (8, 9)
+
+===== numerical tests vs PyTorch reference =====
+  varlen dense                     max_abs=0.00098 mean_abs=0.000013 PASS
+  varlen paged (prefix cache)      max_abs=0.00024 mean_abs=0.000017 PASS
+  decode paged (kvcache)           max_abs=0.00012 mean_abs=0.000008 PASS
+
+RESULT: ALL PASS
