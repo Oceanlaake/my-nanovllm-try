@@ -1,0 +1,162 @@
+"""Prefix-cache benchmark runner (W5 measurement harness).
+
+Examples (run from repo root, nano-vllm env active):
+    python cachebench/run.py --workload shared --zipf 1.0
+    python cachebench/run.py --workload shared --num-blocks 48          # KV-constrained
+    python cachebench/run.py --workload multiturn
+    python cachebench/run.py --workload shared --rate 8                 # online, Poisson arrivals
+    python cachebench/run.py --workload shared --scheduler mypkg.sched:CacheAwareScheduler
+
+Results go to cachebench/results/<tag>.json; see cachebench/README.md for metric definitions.
+"""
+import argparse
+import dataclasses
+import importlib
+import json
+import os
+import platform
+import random
+import subprocess
+import sys
+from types import SimpleNamespace
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)  # works with `python -I` too
+
+from cachebench import workloads as W  # noqa: E402
+from cachebench.core import Instrument, drive  # noqa: E402
+
+
+def load_class(spec: str):
+    mod, _, cls = spec.partition(":")
+    return getattr(importlib.import_module(mod), cls)
+
+
+def parse_range(s: str) -> tuple[int, int]:
+    a, _, b = s.partition(",")
+    return int(a), int(b or a)
+
+
+def git_rev():
+    try:
+        return subprocess.check_output(["git", "-C", REPO, "rev-parse", "--short", "HEAD"], text=True).strip()
+    except Exception:
+        return None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--workload", choices=["random", "shared", "multiturn"], required=True)
+    ap.add_argument("--tag", default="", help="result file name; auto-generated if empty")
+    ap.add_argument("--seed", type=int, default=0)
+    # engine
+    ap.add_argument("--model", default=os.path.expanduser("~/huggingface/Qwen3-0.6B"))
+    ap.add_argument("--mode", choices=["eager", "graph"], default="graph")
+    ap.add_argument("--gpu-mem-util", type=float, default=0.8)
+    ap.add_argument("--max-model-len", type=int, default=4096)
+    ap.add_argument("--max-num-seqs", type=int, default=512)
+    ap.add_argument("--max-num-batched-tokens", type=int, default=16384)
+    ap.add_argument("--num-blocks", type=int, default=0,
+                    help="cap usable KV blocks (0 = all). Makes results GPU-independent and lets you squeeze the cache")
+    ap.add_argument("--scheduler", default="nanovllm.engine.scheduler:Scheduler",
+                    help="module:Class, constructed as Class(config)")
+    ap.add_argument("--temperature", type=float, default=0.6)
+    # workload knobs
+    ap.add_argument("--num-requests", type=int, default=128)
+    ap.add_argument("--out-len", type=parse_range, default=(64, 256))
+    ap.add_argument("--prompt-len", type=parse_range, default=(300, 1300), help="random workload")
+    ap.add_argument("--num-prefixes", type=int, default=8, help="shared workload")
+    ap.add_argument("--prefix-len", type=int, default=1024, help="shared workload")
+    ap.add_argument("--suffix-len", type=parse_range, default=(32, 256), help="shared workload")
+    ap.add_argument("--zipf", type=float, default=0.0, help="shared workload prefix popularity skew")
+    ap.add_argument("--rate", type=float, default=0.0, help="req/s Poisson arrivals; 0 = offline")
+    ap.add_argument("--conversations", type=int, default=16, help="multiturn")
+    ap.add_argument("--turns", type=int, default=6, help="multiturn")
+    ap.add_argument("--first-len", type=int, default=512, help="multiturn")
+    ap.add_argument("--user-len", type=parse_range, default=(64, 128), help="multiturn")
+    ap.add_argument("--turn-out-len", type=int, default=128, help="multiturn")
+    args = ap.parse_args()
+
+    import torch
+    from nanovllm import LLM, SamplingParams
+
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    rng = random.Random(args.seed)
+
+    llm = LLM(args.model, enforce_eager=(args.mode == "eager"), tensor_parallel_size=1,
+              max_model_len=args.max_model_len, gpu_memory_utilization=args.gpu_mem_util,
+              max_num_seqs=args.max_num_seqs, max_num_batched_tokens=args.max_num_batched_tokens)
+    llm.generate(["Benchmark: "], SamplingParams(max_tokens=16), use_tqdm=False)  # warm up
+
+    # Fresh scheduler (and therefore an empty prefix cache) after warm-up, optionally with fewer blocks.
+    cfg = llm.model_runner.config
+    total_blocks = cfg.num_kvcache_blocks
+    nb = total_blocks if args.num_blocks <= 0 else min(args.num_blocks, total_blocks)
+    sched_cfg = SimpleNamespace(**{f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)})
+    sched_cfg.num_kvcache_blocks = nb
+    llm.scheduler = load_class(args.scheduler)(sched_cfg)
+    bs = cfg.kvcache_block_size
+    inst = Instrument(llm.scheduler, bs)
+
+    # Build workload and make sure every request can fit on its own.
+    if args.workload == "multiturn":
+        mt = W.MultiTurn(rng, args.conversations, args.turns, args.first_len, args.user_len, args.turn_out_len)
+        longest = mt.max_total_len()
+    else:
+        if args.workload == "random":
+            reqs = W.random_requests(rng, args.num_requests, args.prompt_len, args.out_len)
+        else:
+            reqs = W.shared_prefix_requests(rng, args.num_requests, args.num_prefixes, args.prefix_len,
+                                            args.suffix_len, args.out_len, args.zipf)
+        if args.rate > 0:
+            W.assign_poisson_arrivals(rng, reqs, args.rate)
+        longest = max(len(r.prompt) + r.max_tokens for r in reqs)
+    need = -(-longest // bs)
+    if longest > cfg.max_model_len or need > nb:
+        sys.exit(f"longest request {longest} tokens needs {need} blocks; have {nb} blocks, max_model_len {cfg.max_model_len}")
+
+    print(f"[cachebench] workload={args.workload} blocks={nb}/{total_blocks} block_size={bs} scheduler={args.scheduler}")
+    if args.workload == "multiturn":
+        wall = 0.0
+        for t in range(args.turns):
+            outs, w = drive(llm, mt.round_requests(t), args.temperature)
+            wall += w
+            mt.feed_outputs(outs)
+            print(f"  turn {t + 1}/{args.turns}: {w:.2f}s")
+    else:
+        _, wall = drive(llm, reqs, args.temperature)
+
+    summ = inst.summary(wall)
+    tag = args.tag or "_".join(x for x in [
+        args.workload,
+        f"z{args.zipf:g}" if args.workload == "shared" else "",
+        f"r{args.rate:g}" if args.rate > 0 else "",
+        f"nb{nb}",
+        args.scheduler.rsplit(":", 1)[-1],
+    ] if x)
+    result = {
+        "tag": tag,
+        "args": {k: list(v) if isinstance(v, tuple) else v for k, v in vars(args).items()},
+        "env": {"git": git_rev(), "gpu": torch.cuda.get_device_name(0), "torch": torch.__version__,
+                "python": platform.python_version()},
+        "kv": {"total_blocks": total_blocks, "used_blocks": nb, "block_size": bs},
+        **summ,
+    }
+    out_dir = os.path.join(REPO, "cachebench", "results")
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, f"{tag}.json")
+    with open(path, "w") as f:
+        json.dump(result, f, indent=2)
+
+    c = summ["counters"]
+    print(f"[cachebench] {tag}")
+    print(f"  throughput   out {summ['output_throughput_tok_s']} tok/s | total {summ['total_throughput_tok_s']} tok/s | wall {summ['wall_s']}s")
+    print(f"  prefix hit   {summ['block_hit_rate']:.1%} (ideal {summ['ideal_block_hit_rate']:.1%}) | prefill compute ratio {summ['prefill_compute_ratio']}")
+    print(f"  preemptions  {c['preemptions']} (re-prefills {c['realloc_calls']}) | same-step duplicate blocks {c['same_step_dup_blocks']}")
+    print(f"  TTFT         p50 {summ['ttft_s']['p50']}s p99 {summ['ttft_s']['p99']}s | E2E p99 {summ['e2e_s']['p99']}s")
+    print(f"  -> {path}")
+
+
+if __name__ == "__main__":
+    main()
