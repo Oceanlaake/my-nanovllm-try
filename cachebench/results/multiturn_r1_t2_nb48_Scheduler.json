@@ -1,0 +1,94 @@
+{
+  "tag": "multiturn_r1_t2_nb48_Scheduler",
+  "args": {
+    "workload": "multiturn",
+    "tag": "",
+    "seed": 0,
+    "model": "/home/dev/huggingface/Qwen3-0.6B",
+    "mode": "graph",
+    "gpu_mem_util": 0.8,
+    "max_model_len": 4096,
+    "max_num_seqs": 512,
+    "max_num_batched_tokens": 16384,
+    "num_blocks": 48,
+    "scheduler": "nanovllm.engine.scheduler:Scheduler",
+    "temperature": 0.6,
+    "num_requests": 128,
+    "out_len": [
+      64,
+      256
+    ],
+    "prompt_len": [
+      300,
+      1300
+    ],
+    "num_prefixes": 8,
+    "prefix_len": 1024,
+    "suffix_len": [
+      32,
+      256
+    ],
+    "zipf": 0.0,
+    "rate": 1.0,
+    "think": 2.0,
+    "conversations": 16,
+    "turns": 6,
+    "first_len": 512,
+    "user_len": [
+      64,
+      128
+    ],
+    "turn_out_len": 128,
+    "trace": "auto",
+    "cpu": false,
+    "cpu_total_blocks": 133
+  },
+  "env": {
+    "git": "1198d0e",
+    "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "torch": "2.5.1+cu124",
+    "python": "3.11.18"
+  },
+  "kv": {
+    "total_blocks": 133,
+    "used_blocks": 48,
+    "block_size": 256
+  },
+  "counters": {
+    "prompt_tokens": 101984,
+    "output_tokens": 12288,
+    "alloc_calls": 98,
+    "realloc_calls": 2,
+    "alloc_tokens": 103725,
+    "eligible_blocks": 341,
+    "hit_blocks": 178,
+    "ideal_hit_blocks": 311,
+    "prefill_steps": 96,
+    "decode_steps": 2913,
+    "prefill_tokens_computed": 58157,
+    "decode_tokens": 12190,
+    "preemptions": 2,
+    "same_step_dup_blocks": 0
+  },
+  "wall_s": 38.91,
+  "output_throughput_tok_s": 315.8,
+  "total_throughput_tok_s": 2936.9,
+  "block_hit_rate": 0.522,
+  "ideal_block_hit_rate": 0.912,
+  "prefill_compute_ratio": 0.5703,
+  "ttft_s": {
+    "mean": 0.0648,
+    "p50": 0.0338,
+    "p90": 0.1044,
+    "p99": 0.4103
+  },
+  "e2e_s": {
+    "mean": 1.7175,
+    "p50": 1.8482,
+    "p99": 2.2772
+  },
+  "tpot_s": {
+    "mean": 0.013,
+    "p99": 0.0164
+  }
+}
