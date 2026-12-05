@@ -5,6 +5,8 @@ the source files under nanovllm/ are not modified. Any scheduler that keeps the 
 interface (add / schedule / postprocess / preempt, block_manager.allocate / hash_blocks)
 can be measured, which is how W5 policies will be compared against the original.
 """
+import heapq
+import random
 import statistics
 import time
 
@@ -179,3 +181,37 @@ def drive(engine, reqs, temperature: float = 0.6):
         for sid, toks in out:
             outputs[sid2idx[sid]] = toks
     return [outputs[k] for k in range(len(reqs))], time.perf_counter() - t0
+
+
+def drive_sessions(engine, mt, start_rate: float, think_mean: float, rng: random.Random,
+                   temperature: float = 0.6):
+    """Online multi-turn: conversation i starts at a Poisson(start_rate) time; after each turn
+    finishes, its next turn is submitted after an Exp(think_mean) "user think time".
+
+    Unlike the offline rounds, conversations drift apart, so at any moment some histories are
+    hot (their next turn is coming soon) and some are cold. Returns wall seconds.
+    """
+    pending, t = [], 0.0
+    for i in range(mt.conversations):
+        t += rng.expovariate(start_rate)
+        heapq.heappush(pending, (t, i, 0))
+    owner = {}  # seq_id -> (conversation, turn)
+    t0 = time.perf_counter()
+    while pending or not engine.is_finished():
+        now = time.perf_counter() - t0
+        while pending and pending[0][0] <= now:
+            _, i, turn = heapq.heappop(pending)
+            seq = Sequence(list(mt.history[i]), SamplingParams(temperature=temperature, max_tokens=mt.out_len, ignore_eos=True))
+            owner[seq.seq_id] = (i, turn)
+            engine.scheduler.add(seq)
+        if engine.is_finished():
+            time.sleep(max(0.0, min(pending[0][0] - now, 0.005)))
+            continue
+        out, _ = engine.step()
+        done = time.perf_counter() - t0
+        for sid, toks in out:
+            i, turn = owner.pop(sid)
+            mt.feed_one(i, toks)
+            if turn + 1 < mt.turns:
+                heapq.heappush(pending, (done + rng.expovariate(1.0 / think_mean), i, turn + 1))
+    return time.perf_counter() - t0

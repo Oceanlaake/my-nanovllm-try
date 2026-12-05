@@ -6,6 +6,9 @@ Examples (run from repo root, nano-vllm env active):
     python cachebench/run.py --workload multiturn
     python cachebench/run.py --workload shared --rate 8                 # online, Poisson arrivals
     python cachebench/run.py --workload shared --scheduler mypkg.sched:CacheAwareScheduler
+    python cachebench/run.py --workload multiturn --rate 2 --think 2        # online: Poisson starts + think time
+    python cachebench/run.py --workload multiturn --num-blocks 48 --trace auto   # -> cachebench/traces/<tag>.trace
+    python cachebench/run.py --workload shared --cpu --trace t.trace     # no GPU: real scheduler, random tokens
 
 Results go to cachebench/results/<tag>.json; see cachebench/README.md for metric definitions.
 """
@@ -23,8 +26,11 @@ from types import SimpleNamespace
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)  # works with `python -I` too
 
+if "--cpu" in sys.argv:  # must happen before anything imports nanovllm
+    from cachebench.cpu_engine import install_stubs
+    install_stubs()
 from cachebench import workloads as W  # noqa: E402
-from cachebench.core import Instrument, drive  # noqa: E402
+from cachebench.core import Instrument, drive, drive_sessions  # noqa: E402
 
 
 def load_class(spec: str):
@@ -69,35 +75,69 @@ def main():
     ap.add_argument("--prefix-len", type=int, default=1024, help="shared workload")
     ap.add_argument("--suffix-len", type=parse_range, default=(32, 256), help="shared workload")
     ap.add_argument("--zipf", type=float, default=0.0, help="shared workload prefix popularity skew")
-    ap.add_argument("--rate", type=float, default=0.0, help="req/s Poisson arrivals; 0 = offline")
+    ap.add_argument("--rate", type=float, default=0.0,
+                    help="Poisson arrivals, 0 = offline. random/shared: requests/s; multiturn: conversation starts/s")
+    ap.add_argument("--think", type=float, default=2.0, help="multiturn online: mean think time (s) between turns")
     ap.add_argument("--conversations", type=int, default=16, help="multiturn")
     ap.add_argument("--turns", type=int, default=6, help="multiturn")
     ap.add_argument("--first-len", type=int, default=512, help="multiturn")
     ap.add_argument("--user-len", type=parse_range, default=(64, 128), help="multiturn")
     ap.add_argument("--turn-out-len", type=int, default=128, help="multiturn")
+    # trace / CPU mode
+    ap.add_argument("--trace", default="",
+                    help="write a block-level event trace here (for cachebench/sim); 'auto' = cachebench/traces/<tag>.trace")
+    ap.add_argument("--cpu", action="store_true",
+                    help="no model: real scheduler + random tokens. Block counters match GPU runs offline; timings do not")
+    ap.add_argument("--cpu-total-blocks", type=int, default=133,
+                    help="--cpu only: pretend the GPU has this many KV blocks (133 = RTX 4060 Laptop, graph mode)")
     args = ap.parse_args()
 
-    import torch
-    from nanovllm import LLM, SamplingParams
-
     random.seed(args.seed)
-    torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
 
-    llm = LLM(args.model, enforce_eager=(args.mode == "eager"), tensor_parallel_size=1,
-              max_model_len=args.max_model_len, gpu_memory_utilization=args.gpu_mem_util,
-              max_num_seqs=args.max_num_seqs, max_num_batched_tokens=args.max_num_batched_tokens)
-    llm.generate(["Benchmark: "], SamplingParams(max_tokens=16), use_tqdm=False)  # warm up
+    if args.cpu:
+        from cachebench.cpu_engine import FakeEngine
+        llm = FakeEngine(args.seed)
+        cfg = SimpleNamespace(max_num_seqs=args.max_num_seqs, max_num_batched_tokens=args.max_num_batched_tokens,
+                              max_model_len=args.max_model_len, eos=-1, kvcache_block_size=256,
+                              num_kvcache_blocks=args.cpu_total_blocks)
+        total_blocks = cfg.num_kvcache_blocks
+        nb = total_blocks if args.num_blocks <= 0 else min(args.num_blocks, total_blocks)
+        sched_cfg = SimpleNamespace(**vars(cfg))
+    else:
+        import torch
+        from nanovllm import LLM, SamplingParams
+        torch.manual_seed(args.seed)
 
-    # Fresh scheduler (and therefore an empty prefix cache) after warm-up, optionally with fewer blocks.
-    cfg = llm.model_runner.config
-    total_blocks = cfg.num_kvcache_blocks
-    nb = total_blocks if args.num_blocks <= 0 else min(args.num_blocks, total_blocks)
-    sched_cfg = SimpleNamespace(**{f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)})
+        llm = LLM(args.model, enforce_eager=(args.mode == "eager"), tensor_parallel_size=1,
+                  max_model_len=args.max_model_len, gpu_memory_utilization=args.gpu_mem_util,
+                  max_num_seqs=args.max_num_seqs, max_num_batched_tokens=args.max_num_batched_tokens)
+        llm.generate(["Benchmark: "], SamplingParams(max_tokens=16), use_tqdm=False)  # warm up
+
+        # Fresh scheduler (and therefore an empty prefix cache) after warm-up, optionally with fewer blocks.
+        cfg = llm.model_runner.config
+        total_blocks = cfg.num_kvcache_blocks
+        nb = total_blocks if args.num_blocks <= 0 else min(args.num_blocks, total_blocks)
+        sched_cfg = SimpleNamespace(**{f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)})
     sched_cfg.num_kvcache_blocks = nb
     llm.scheduler = load_class(args.scheduler)(sched_cfg)
     bs = cfg.kvcache_block_size
+    tag = args.tag or "_".join(x for x in [
+        args.workload,
+        f"z{args.zipf:g}" if args.workload == "shared" else "",
+        f"r{args.rate:g}" if args.rate > 0 else "",
+        f"t{args.think:g}" if args.workload == "multiturn" and args.rate > 0 else "",
+        f"nb{nb}",
+        args.scheduler.rsplit(":", 1)[-1],
+        "cpu" if args.cpu else "",
+    ] if x)
     inst = Instrument(llm.scheduler, bs)
+    tracer = None
+    if args.trace:
+        from cachebench.trace import Tracer
+        trace_path = os.path.join(REPO, "cachebench", "traces", f"{tag}.trace") if args.trace == "auto" else args.trace
+        os.makedirs(os.path.dirname(os.path.abspath(trace_path)), exist_ok=True)
+        tracer = Tracer(llm.scheduler, bs, trace_path)
 
     # Build workload and make sure every request can fit on its own.
     if args.workload == "multiturn":
@@ -117,7 +157,9 @@ def main():
         sys.exit(f"longest request {longest} tokens needs {need} blocks; have {nb} blocks, max_model_len {cfg.max_model_len}")
 
     print(f"[cachebench] workload={args.workload} blocks={nb}/{total_blocks} block_size={bs} scheduler={args.scheduler}")
-    if args.workload == "multiturn":
+    if args.workload == "multiturn" and args.rate > 0:
+        wall = drive_sessions(llm, mt, args.rate, args.think, rng, args.temperature)
+    elif args.workload == "multiturn":
         wall = 0.0
         for t in range(args.turns):
             outs, w = drive(llm, mt.round_requests(t), args.temperature)
@@ -127,18 +169,15 @@ def main():
     else:
         _, wall = drive(llm, reqs, args.temperature)
 
+    if tracer:
+        tracer.close()
     summ = inst.summary(wall)
-    tag = args.tag or "_".join(x for x in [
-        args.workload,
-        f"z{args.zipf:g}" if args.workload == "shared" else "",
-        f"r{args.rate:g}" if args.rate > 0 else "",
-        f"nb{nb}",
-        args.scheduler.rsplit(":", 1)[-1],
-    ] if x)
     result = {
         "tag": tag,
         "args": {k: list(v) if isinstance(v, tuple) else v for k, v in vars(args).items()},
-        "env": {"git": git_rev(), "gpu": torch.cuda.get_device_name(0), "torch": torch.__version__,
+        "env": {"git": git_rev(),
+                "gpu": "cpu-fake" if args.cpu else torch.cuda.get_device_name(0),
+                "torch": None if args.cpu else torch.__version__,
                 "python": platform.python_version()},
         "kv": {"total_blocks": total_blocks, "used_blocks": nb, "block_size": bs},
         **summ,

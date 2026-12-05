@@ -21,6 +21,22 @@ python -I cachebench/run.py --workload shared --scheduler mymod:MyScheduler   # 
 
 结果写到 `cachebench/results/<tag>.json`。
 
+## 在线到达（Poisson）
+
+```bash
+bash cachebench/run_poisson.sh           # shared × {全部 KV, 48 块} × rate {2,4,6,8}，加 multiturn 与 random 对照，约 20–25 分钟
+python cachebench/summarize.py "" "*_r*" # 只看在线结果
+```
+
+- `random` / `shared`：`--rate` 是每秒到达的请求数。
+- `multiturn`：`--rate` 是每秒开始的对话数；每轮结束后等 Exp(`--think`) 秒的"用户思考时间"再发下一轮。对话之间各走各的，有的历史很快会被再用、有的很久不用，比离线按轮同步更接近真实聊天服务。
+
+## 块级 trace 与离线淘汰模拟器
+
+- `--trace auto` 把块级事件写到 `cachebench/traces/<tag>.trace`（格式见 `trace.py`）。
+- `cachebench/sim/` 是 C++ 写的离线模拟器：用同一份 trace 比较 LRU（nano-vllm 原版的精确复刻）、空白块优先、MRU、Belady（上限）。见 `sim/README.md`。
+- `--cpu`：不加载模型，原版 scheduler/block_manager + 随机 token。**离线**（rate=0）的块计数和 GPU 完全一致，可以在没有 GPU 的机器上生成 trace、快速迭代调度器；在线模式和所有时间指标在 CPU 下没有意义。
+
 ## Workload
 
 | 名字 | 内容 | 用途 |

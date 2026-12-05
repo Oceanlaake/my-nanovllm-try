@@ -62,7 +62,9 @@ class MultiTurn:
 
     Turn k prompt = turn k-1 prompt + turn k-1 output + a new user message,
     so the whole previous turn (including generated tokens) is a reusable prefix.
-    Rounds run one after another; within a round all conversations are submitted together.
+    Offline (rate=0): rounds run one after another; within a round all conversations are
+    submitted together. Online (rate>0): see core.drive_sessions, each conversation runs on its own
+    clock (Poisson start, then think time between turns).
     """
     rng: random.Random
     conversations: int
@@ -83,4 +85,7 @@ class MultiTurn:
 
     def feed_outputs(self, outputs: list[list[int]]):
         for i, out in enumerate(outputs):
-            self.history[i] = self.history[i] + list(out) + rand_tokens(self.rng, rand_len(self.rng, self.user_len))
+            self.feed_one(i, out)
+
+    def feed_one(self, i: int, out: list[int]):
+        self.history[i] = self.history[i] + list(out) + rand_tokens(self.rng, rand_len(self.rng, self.user_len))

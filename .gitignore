@@ -196,3 +196,5 @@ cython_debug/
 
 # Keep committed validation records (the global *.log rule above would ignore them)
 !setup/logs/*.log
+# cache simulator binary
+cachebench/sim/sim
