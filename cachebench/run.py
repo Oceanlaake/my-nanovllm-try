@@ -7,6 +7,7 @@ Examples (run from repo root, nano-vllm env active):
     python cachebench/run.py --workload shared --rate 8                 # online, Poisson arrivals
     python cachebench/run.py --workload shared --scheduler mypkg.sched:CacheAwareScheduler
     python cachebench/run.py --workload multiturn --rate 2 --think 2        # online: Poisson starts + think time
+    python cachebench/run.py --workload multiturn --rate 2 --num-blocks 48 --max-active-convs 6 --conv-timeout 4
     python cachebench/run.py --workload multiturn --num-blocks 48 --trace auto   # -> cachebench/traces/<tag>.trace
     python cachebench/run.py --workload shared --cpu --trace t.trace     # no GPU: real scheduler, random tokens
 
@@ -16,11 +17,13 @@ import argparse
 import dataclasses
 import importlib
 import json
+import math
 import os
 import platform
 import random
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -55,6 +58,7 @@ def main():
     ap.add_argument("--workload", choices=["random", "shared", "multiturn"], required=True)
     ap.add_argument("--tag", default="", help="result file name; auto-generated if empty")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--out-dir", default=os.path.join(REPO, "cachebench", "results"))
     # engine
     ap.add_argument("--model", default=os.path.expanduser("~/huggingface/Qwen3-0.6B"))
     ap.add_argument("--mode", choices=["eager", "graph"], default="graph")
@@ -77,27 +81,42 @@ def main():
     ap.add_argument("--zipf", type=float, default=0.0, help="shared workload prefix popularity skew")
     ap.add_argument("--rate", type=float, default=0.0,
                     help="Poisson arrivals, 0 = offline. random/shared: requests/s; multiturn: conversation starts/s")
-    ap.add_argument("--think", type=float, default=2.0, help="multiturn online: mean think time (s) between turns")
+    ap.add_argument("--think", type=float, default=2.0, help="multiturn online: mean think time (s) between turns, 0 = back-to-back")
     ap.add_argument("--conversations", type=int, default=16, help="multiturn")
     ap.add_argument("--turns", type=int, default=6, help="multiturn")
     ap.add_argument("--first-len", type=int, default=512, help="multiturn")
     ap.add_argument("--user-len", type=parse_range, default=(64, 128), help="multiturn")
     ap.add_argument("--turn-out-len", type=int, default=128, help="multiturn")
+    # conversation-aware admission control (multiturn online only)
+    ap.add_argument("--max-active-convs", type=int, default=0,
+                    help="N: at most this many conversations hold a slot; 0 = off, original scheduler")
+    ap.add_argument("--conv-timeout", type=float, default=math.inf,
+                    help="T: release the slot after this many seconds without a new turn (default: never)")
+    ap.add_argument("--no-end-hint", action="store_true",
+                    help="do not tell the scheduler which turn is a conversation's last, so only T releases slots")
     # trace / CPU mode
     ap.add_argument("--trace", default="",
                     help="write a block-level event trace here (for cachebench/sim); 'auto' = cachebench/traces/<tag>.trace")
     ap.add_argument("--cpu", action="store_true",
-                    help="no model: real scheduler + random tokens. Block counters match GPU runs offline; timings do not")
+                    help="no model: real scheduler + random tokens. Block counters match GPU runs offline; online timings come from a cost model")
+    ap.add_argument("--cpu-cost-scale", type=float, default=1.0, help="--cpu only: multiply the modelled step times")
     ap.add_argument("--cpu-total-blocks", type=int, default=133,
                     help="--cpu only: pretend the GPU has this many KV blocks (133 = RTX 4060 Laptop, graph mode)")
     args = ap.parse_args()
+    if args.max_active_convs > 0:
+        if args.workload != "multiturn" or args.rate <= 0:
+            ap.error("--max-active-convs needs --workload multiturn with --rate > 0")
+        if args.no_end_hint and math.isinf(args.conv_timeout):
+            ap.error("--no-end-hint needs a finite --conv-timeout, otherwise slots are never released")
+        if args.scheduler == ap.get_default("scheduler"):
+            args.scheduler = "nanovllm.engine.conv_scheduler:ConvAdmissionScheduler"
 
     random.seed(args.seed)
     rng = random.Random(args.seed)
 
     if args.cpu:
-        from cachebench.cpu_engine import FakeEngine
-        llm = FakeEngine(args.seed)
+        from cachebench.cpu_engine import FakeEngine, StepCost
+        llm = FakeEngine(args.seed, cost=StepCost(scale=args.cpu_cost_scale))
         cfg = SimpleNamespace(max_num_seqs=args.max_num_seqs, max_num_batched_tokens=args.max_num_batched_tokens,
                               max_model_len=args.max_model_len, eos=-1, kvcache_block_size=256,
                               num_kvcache_blocks=args.cpu_total_blocks)
@@ -120,18 +139,27 @@ def main():
         nb = total_blocks if args.num_blocks <= 0 else min(args.num_blocks, total_blocks)
         sched_cfg = SimpleNamespace(**{f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)})
     sched_cfg.num_kvcache_blocks = nb
+    sched_cfg.max_active_convs, sched_cfg.conv_timeout = args.max_active_convs, args.conv_timeout
     llm.scheduler = load_class(args.scheduler)(sched_cfg)
+    online_cpu = args.cpu and args.workload == "multiturn" and args.rate > 0
+    clock = llm.clock if online_cpu else time.perf_counter
+    sleep = llm.clock.sleep if online_cpu else time.sleep
+    llm.scheduler.clock = clock
     bs = cfg.kvcache_block_size
     tag = args.tag or "_".join(x for x in [
         args.workload,
         f"z{args.zipf:g}" if args.workload == "shared" else "",
         f"r{args.rate:g}" if args.rate > 0 else "",
         f"t{args.think:g}" if args.workload == "multiturn" and args.rate > 0 else "",
+        f"c{args.conversations}" if args.conversations != ap.get_default("conversations") else "",
         f"nb{nb}",
+        f"N{args.max_active_convs}T{args.conv_timeout:g}" if args.max_active_convs > 0 else "",
+        "nohint" if args.no_end_hint and args.max_active_convs > 0 else "",
+        f"s{args.seed}" if args.seed else "",
         args.scheduler.rsplit(":", 1)[-1],
         "cpu" if args.cpu else "",
     ] if x)
-    inst = Instrument(llm.scheduler, bs)
+    inst = Instrument(llm.scheduler, bs, clock)
     tracer = None
     if args.trace:
         from cachebench.trace import Tracer
@@ -158,7 +186,8 @@ def main():
 
     print(f"[cachebench] workload={args.workload} blocks={nb}/{total_blocks} block_size={bs} scheduler={args.scheduler}")
     if args.workload == "multiturn" and args.rate > 0:
-        wall = drive_sessions(llm, mt, args.rate, args.think, rng, args.temperature)
+        wall = drive_sessions(llm, mt, args.rate, args.think, rng, args.temperature,
+                              end_hint=not args.no_end_hint, clock=clock, sleep=sleep)
     elif args.workload == "multiturn":
         wall = 0.0
         for t in range(args.turns):
@@ -174,7 +203,7 @@ def main():
     summ = inst.summary(wall)
     result = {
         "tag": tag,
-        "args": {k: list(v) if isinstance(v, tuple) else v for k, v in vars(args).items()},
+        "args": {k: list(v) if isinstance(v, tuple) else "inf" if v == math.inf else v for k, v in vars(args).items()},
         "env": {"git": git_rev(),
                 "gpu": "cpu-fake" if args.cpu else torch.cuda.get_device_name(0),
                 "torch": None if args.cpu else torch.__version__,
@@ -182,7 +211,9 @@ def main():
         "kv": {"total_blocks": total_blocks, "used_blocks": nb, "block_size": bs},
         **summ,
     }
-    out_dir = os.path.join(REPO, "cachebench", "results")
+    if args.max_active_convs > 0:
+        result["conv_timeouts"] = llm.scheduler.conv_timeouts
+    out_dir = args.out_dir
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{tag}.json")
     with open(path, "w") as f:
@@ -194,6 +225,10 @@ def main():
     print(f"  prefix hit   {summ['block_hit_rate']:.1%} (ideal {summ['ideal_block_hit_rate']:.1%}) | prefill compute ratio {summ['prefill_compute_ratio']}")
     print(f"  preemptions  {c['preemptions']} (re-prefills {c['realloc_calls']}) | same-step duplicate blocks {c['same_step_dup_blocks']}")
     print(f"  TTFT         p50 {summ['ttft_s']['p50']}s p99 {summ['ttft_s']['p99']}s | E2E p99 {summ['e2e_s']['p99']}s")
+    if "conversations" in summ:
+        q = summ["conversations"]
+        print(f"  conv queue   steps mean {q['queue_steps_total']['mean']} max {q['queue_steps_total']['max']} | "
+              f"seconds mean {q['queue_s_total']['mean']} max {q['queue_s_total']['max']}")
     print(f"  -> {path}")
 
 

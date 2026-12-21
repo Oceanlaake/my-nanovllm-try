@@ -33,8 +33,9 @@ def pct(xs, p):
 
 
 class Instrument:
-    def __init__(self, scheduler, block_size: int):
+    def __init__(self, scheduler, block_size: int, clock=time.perf_counter):
         self.s = scheduler
+        self.clock = clock
         self.bs = block_size
         self.seen: set[int] = set()  # every full block ever computed = an infinite cache
         self.c = dict(
@@ -52,6 +53,10 @@ class Instrument:
         self.arrival, self.first, self.done = {}, {}, {}
         self.n_out = {}
         self.preempted: set[int] = set()
+        # Queueing = from add() to the first allocate(), in schedule() calls and in seconds.
+        self.step = 0
+        self.arrival_step, self.queue_steps, self.queue_s = {}, {}, {}
+        self.conv_of = {}  # seq_id -> conv_id, for requests that belong to a conversation
         self._wrap()
 
     def _wrap(self):
@@ -59,7 +64,10 @@ class Instrument:
 
         orig_add = s.add
         def add(seq):
-            self.arrival[seq.seq_id] = time.perf_counter()
+            self.arrival[seq.seq_id] = self.clock()
+            self.arrival_step[seq.seq_id] = self.step
+            if getattr(seq, "conv_id", None) is not None:
+                self.conv_of[seq.seq_id] = seq.conv_id
             c["prompt_tokens"] += len(seq)
             return orig_add(seq)
         s.add = add
@@ -72,6 +80,10 @@ class Instrument:
                 if h not in self.seen:
                     break
                 ideal += 1
+            if seq.seq_id not in self.queue_steps:
+                # -1: the schedule() call that admits it is not waiting
+                self.queue_steps[seq.seq_id] = self.step - self.arrival_step[seq.seq_id] - 1
+                self.queue_s[seq.seq_id] = self.clock() - self.arrival[seq.seq_id]
             c["alloc_calls"] += 1
             c["realloc_calls"] += seq.seq_id in self.preempted
             c["alloc_tokens"] += len(seq)
@@ -92,6 +104,7 @@ class Instrument:
 
         orig_sched = s.schedule
         def schedule():
+            self.step += 1
             seqs, is_prefill = orig_sched()
             if is_prefill:
                 c["prefill_steps"] += 1
@@ -120,7 +133,7 @@ class Instrument:
         orig_post = s.postprocess
         def postprocess(seqs, token_ids, is_prefill):
             r = orig_post(seqs, token_ids, is_prefill)
-            now = time.perf_counter()
+            now = self.clock()
             for q in seqs:
                 if q.num_completion_tokens >= 1 and q.seq_id not in self.first:
                     self.first[q.seq_id] = now
@@ -153,7 +166,29 @@ class Instrument:
             "e2e_s": {"mean": r(statistics.mean(e2e)) if e2e else None,
                       "p50": r(pct(e2e, 50)), "p99": r(pct(e2e, 99))},
             "tpot_s": {"mean": r(statistics.mean(tpot)) if tpot else None, "p99": r(pct(tpot, 99))},
+            **self._conv_summary(),
         }
+
+    def _conv_summary(self) -> dict:
+        """Queueing per conversation: `total` sums all its turns, `first` is its first turn only."""
+        if not self.conv_of:
+            return {}
+        turns = {}
+        for sid, cid in self.conv_of.items():  # insertion order = arrival order
+            turns.setdefault(cid, []).append(sid)
+        dist = lambda xs: {"mean": round(statistics.mean(xs), 4), "p50": round(pct(xs, 50), 4),
+                           "p99": round(pct(xs, 99), 4), "max": round(max(xs), 4)}
+        span = [self.done[s[-1]] - self.arrival[s[0]] for s in turns.values()]
+        later = [self.first[i] - self.arrival[i] for s in turns.values() for i in s[1:]]
+        return {"conversations": {
+            "count": len(turns),
+            "queue_steps_total": dist([sum(self.queue_steps[i] for i in s) for s in turns.values()]),
+            "queue_steps_first": dist([self.queue_steps[s[0]] for s in turns.values()]),
+            "queue_s_total": dist([sum(self.queue_s[i] for i in s) for s in turns.values()]),
+            "queue_s_first": dist([self.queue_s[s[0]] for s in turns.values()]),
+            "later_turn_ttft_s": dist(later) if later else None,
+            "duration_s": dist(span),  # first arrival -> last token of the last turn, think time included
+        }}
 
 
 def drive(engine, reqs, temperature: float = 0.6):
@@ -184,34 +219,41 @@ def drive(engine, reqs, temperature: float = 0.6):
 
 
 def drive_sessions(engine, mt, start_rate: float, think_mean: float, rng: random.Random,
-                   temperature: float = 0.6):
+                   temperature: float = 0.6, end_hint: bool = True, clock=time.perf_counter, sleep=time.sleep):
     """Online multi-turn: conversation i starts at a Poisson(start_rate) time; after each turn
     finishes, its next turn is submitted after an Exp(think_mean) "user think time".
 
     Unlike the offline rounds, conversations drift apart, so at any moment some histories are
     hot (their next turn is coming soon) and some are cold. Returns wall seconds.
+
+    think_mean = 0 submits the next turn as soon as the previous one finishes (back-to-back).
+    end_hint marks each conversation's last turn; without it a scheduler can only guess by timeout.
     """
+    has_runnable = getattr(engine.scheduler, "has_runnable", lambda: not engine.is_finished())
     pending, t = [], 0.0
     for i in range(mt.conversations):
         t += rng.expovariate(start_rate)
         heapq.heappush(pending, (t, i, 0))
     owner = {}  # seq_id -> (conversation, turn)
-    t0 = time.perf_counter()
+    t0 = clock()
     while pending or not engine.is_finished():
-        now = time.perf_counter() - t0
+        now = clock() - t0
         while pending and pending[0][0] <= now:
             _, i, turn = heapq.heappop(pending)
             seq = Sequence(list(mt.history[i]), SamplingParams(temperature=temperature, max_tokens=mt.out_len, ignore_eos=True))
+            seq.conv_id, seq.conv_last = i, end_hint and turn + 1 == mt.turns
             owner[seq.seq_id] = (i, turn)
             engine.scheduler.add(seq)
-        if engine.is_finished():
-            time.sleep(max(0.0, min(pending[0][0] - now, 0.005)))
+        if not has_runnable():
+            # Idle, or everything left is held back by admission control until a slot frees up.
+            sleep(max(0.0, min(pending[0][0] - now, 0.005)) if pending else 0.005)
             continue
         out, _ = engine.step()
-        done = time.perf_counter() - t0
+        done = clock() - t0
         for sid, toks in out:
             i, turn = owner.pop(sid)
             mt.feed_one(i, toks)
             if turn + 1 < mt.turns:
-                heapq.heappush(pending, (done + rng.expovariate(1.0 / think_mean), i, turn + 1))
-    return time.perf_counter() - t0
+                think = rng.expovariate(1.0 / think_mean) if think_mean > 0 else 0.0
+                heapq.heappush(pending, (done + think, i, turn + 1))
+    return clock() - t0

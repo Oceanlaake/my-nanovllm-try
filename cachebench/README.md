@@ -35,7 +35,18 @@ python cachebench/summarize.py "" "*_r*" # 只看在线结果
 
 - `--trace auto` 把块级事件写到 `cachebench/traces/<tag>.trace`（格式见 `trace.py`）。
 - `cachebench/sim/` 是 C++ 写的离线模拟器：用同一份 trace 比较 LRU（nano-vllm 原版的精确复刻）、空白块优先、MRU、Belady（上限）。见 `sim/README.md`。
-- `--cpu`：不加载模型，原版 scheduler/block_manager + 随机 token。**离线**（rate=0）的块计数和 GPU 完全一致，可以在没有 GPU 的机器上生成 trace、快速迭代调度器；在线模式和所有时间指标在 CPU 下没有意义。
+- `--cpu`：不加载模型，原版 scheduler/block_manager + 随机 token。**离线**（rate=0）的块计数和 GPU 完全一致，可以在没有 GPU 的机器上生成 trace、快速迭代调度器；在线 multiturn 用虚拟时钟：每步按 `cpu_engine.StepCost` 估计的 GPU 步时推进，命中率和抢占的趋势可用，时间类数字是估计值。其他负载的在线模式和时间指标在 CPU 下没有意义。
+
+## 会话感知准入控制（multiturn 在线）
+
+```bash
+python -I cachebench/run.py --workload multiturn --rate 4 --think 0 --num-blocks 48 --max-active-convs 8
+python cachebench/sweep_conv.py out.csv --N 0,8 --T 2,inf   # CPU 扫描
+bash cachebench/run_conv.sh                                  # GPU 验证，约 25–30 分钟
+pytest tests/admission
+```
+
+`--max-active-convs N`：最多 N 个会话占名额，0（默认）为原版行为。`--conv-timeout T`：空闲 T 秒后释放名额，默认不超时。`--no-end-hint`：不告诉调度器哪一轮是最后一轮。`--think 0`：轮次背靠背。结论见 `results/conv_admission.md`。
 
 ## Workload
 

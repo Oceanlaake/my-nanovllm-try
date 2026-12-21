@@ -22,7 +22,13 @@ for p in sorted(glob.glob(os.path.join(d, pattern))):
         r["prefill_compute_ratio"], c["same_step_dup_blocks"], c["preemptions"],
         r["output_throughput_tok_s"], r["ttft_s"]["p50"], r["ttft_s"]["p99"], r["e2e_s"]["p99"],
     ])
+    if "conversations" in r:  # multiturn online runs since conversation-aware admission
+        q = r["conversations"]
+        rows[-1] += [r["ttft_s"]["mean"], q["later_turn_ttft_s"]["mean"], q["queue_steps_total"]["mean"], q["duration_s"]["mean"]]
 head = ["tag", "blocks", "hit", "ideal hit", "prefill ratio", "dup blocks", "preempt", "out tok/s", "TTFT p50", "TTFT p99", "E2E p99"]
+if any(len(row) > len(head) for row in rows):
+    head += ["TTFT mean", "later-turn TTFT", "queue steps/conv", "conv duration"]
+    rows = [row + [""] * (len(head) - len(row)) for row in rows]
 print("| " + " | ".join(head) + " |")
 print("|" + "---|" * len(head))
 for row in rows:
