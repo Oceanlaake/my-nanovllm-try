@@ -42,11 +42,11 @@ python cachebench/summarize.py "" "*_r*" # 只看在线结果
 ```bash
 python -I cachebench/run.py --workload multiturn --rate 4 --think 0 --num-blocks 48 --max-active-convs 8
 python cachebench/sweep_conv.py out.csv --N 0,8 --T 2,inf   # CPU 扫描
-bash cachebench/run_conv.sh                                  # GPU 验证，约 25–30 分钟
+bash cachebench/run_conv.sh                                  # GPU 验证，约 30–40 分钟
 pytest tests/admission
 ```
 
-`--max-active-convs N`：最多 N 个会话占名额，0（默认）为原版行为。`--conv-timeout T`：空闲 T 秒后释放名额，默认不超时。`--no-end-hint`：不告诉调度器哪一轮是最后一轮。`--think 0`：轮次背靠背。结论见 `results/conv_admission.md`。
+`--max-active-convs N`：最多 N 个会话占名额，0（默认）为原版行为。`--conv-timeout T`：空闲 T 秒后释放名额，默认不超时。`--no-end-hint`：不告诉调度器哪一轮是最后一轮。`--think 0`：轮次背靠背。`--warmup-s S`：正式计时前先跑不计入结果的预热批次，至少 S 秒，直到连续 3 批耗时相差不超过 3%（最多 4S 秒），预热情况和 GPU 频率、温度写进结果 JSON。结论见 `results/conv_admission.md`。
 
 ## Workload
 

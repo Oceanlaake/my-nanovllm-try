@@ -33,7 +33,7 @@ if "--cpu" in sys.argv:  # must happen before anything imports nanovllm
     from cachebench.cpu_engine import install_stubs
     install_stubs()
 from cachebench import workloads as W  # noqa: E402
-from cachebench.core import Instrument, drive, drive_sessions  # noqa: E402
+from cachebench.core import Instrument, drive, drive_sessions, warm_up  # noqa: E402
 
 
 def load_class(spec: str):
@@ -53,6 +53,17 @@ def git_rev():
         return None
 
 
+def gpu_state():
+    """Clock, temperature etc. right now, to spot a cold or throttled GPU afterwards."""
+    keys = ["pstate", "clocks.sm", "temperature.gpu", "power.draw"]
+    try:
+        out = subprocess.check_output(["nvidia-smi", "--query-gpu=" + ",".join(keys), "--format=csv,noheader,nounits"],
+                                      text=True, timeout=10)
+        return dict(zip(keys, (x.strip() for x in out.splitlines()[0].split(","))))
+    except Exception:
+        return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--workload", choices=["random", "shared", "multiturn"], required=True)
@@ -68,6 +79,8 @@ def main():
     ap.add_argument("--max-num-batched-tokens", type=int, default=16384)
     ap.add_argument("--num-blocks", type=int, default=0,
                     help="cap usable KV blocks (0 = all). Makes results GPU-independent and lets you squeeze the cache")
+    ap.add_argument("--warmup-s", type=float, default=0.0,
+                    help="GPU only: run unmeasured batches for at least this long, until their time is stable (max 4x). 0 = off")
     ap.add_argument("--scheduler", default="nanovllm.engine.scheduler:Scheduler",
                     help="module:Class, constructed as Class(config)")
     ap.add_argument("--temperature", type=float, default=0.6)
@@ -114,6 +127,7 @@ def main():
     random.seed(args.seed)
     rng = random.Random(args.seed)
 
+    warmup = None
     if args.cpu:
         from cachebench.cpu_engine import FakeEngine, StepCost
         llm = FakeEngine(args.seed, cost=StepCost(scale=args.cpu_cost_scale))
@@ -132,6 +146,12 @@ def main():
                   max_model_len=args.max_model_len, gpu_memory_utilization=args.gpu_mem_util,
                   max_num_seqs=args.max_num_seqs, max_num_batched_tokens=args.max_num_batched_tokens)
         llm.generate(["Benchmark: "], SamplingParams(max_tokens=16), use_tqdm=False)  # warm up
+        if args.warmup_s > 0:
+            wrng = random.Random(12345)  # own rng: the workload stays the same with and without warm-up
+            sp = SamplingParams(max_tokens=64, ignore_eos=True)
+            warmup = warm_up(lambda: llm.generate([W.rand_tokens(wrng, 512) for _ in range(8)], sp, use_tqdm=False),
+                             args.warmup_s, 4 * args.warmup_s)
+            print(f"[cachebench] warm-up {warmup}")
 
         # Fresh scheduler (and therefore an empty prefix cache) after warm-up, optionally with fewer blocks.
         cfg = llm.model_runner.config
@@ -184,6 +204,7 @@ def main():
     if longest > cfg.max_model_len or need > nb:
         sys.exit(f"longest request {longest} tokens needs {need} blocks; have {nb} blocks, max_model_len {cfg.max_model_len}")
 
+    gpu_before = None if args.cpu else gpu_state()
     print(f"[cachebench] workload={args.workload} blocks={nb}/{total_blocks} block_size={bs} scheduler={args.scheduler}")
     if args.workload == "multiturn" and args.rate > 0:
         wall = drive_sessions(llm, mt, args.rate, args.think, rng, args.temperature,
@@ -198,6 +219,7 @@ def main():
     else:
         _, wall = drive(llm, reqs, args.temperature)
 
+    gpu_after = None if args.cpu else gpu_state()
     if tracer:
         tracer.close()
     summ = inst.summary(wall)
@@ -209,6 +231,8 @@ def main():
                 "torch": None if args.cpu else torch.__version__,
                 "python": platform.python_version()},
         "kv": {"total_blocks": total_blocks, "used_blocks": nb, "block_size": bs},
+        "warmup": warmup,
+        "gpu_state": {"before": gpu_before, "after": gpu_after},
         **summ,
     }
     if args.max_active_convs > 0:

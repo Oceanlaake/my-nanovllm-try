@@ -191,6 +191,23 @@ class Instrument:
         }}
 
 
+def warm_up(run_round, min_s: float, max_s: float, tol: float = 0.03, clock=time.perf_counter) -> dict:
+    """Repeat an identical batch until the GPU is at a steady speed; none of it is measured.
+
+    Stops once `min_s` has passed and the last 3 rounds agree within `tol`, or at `max_s`.
+    """
+    rounds, t0 = [], clock()
+    stable = False
+    while not stable and clock() - t0 < max_s:
+        t = clock()
+        run_round()
+        rounds.append(clock() - t)
+        last = rounds[-3:]
+        stable = clock() - t0 >= min_s and len(last) == 3 and max(last) - min(last) <= tol * min(last)
+    return {"stable": stable, "total_s": round(clock() - t0, 2), "rounds": len(rounds),
+            "first_round_s": round(rounds[0], 4), "last_round_s": round(rounds[-1], 4)}
+
+
 def drive(engine, reqs, temperature: float = 0.6):
     """Submit `reqs` (respecting .arrival) and step `engine` until all finish.
 
